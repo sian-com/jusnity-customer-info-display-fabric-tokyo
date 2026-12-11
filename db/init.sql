@@ -65,5 +65,5 @@ GRANT SELECT ON lab_customers TO lab_shop_app;
 GRANT UPDATE (password_hash) ON lab_customers TO lab_shop_app;
 GRANT SELECT, INSERT, UPDATE ON lab_sessions TO lab_shop_app;
 GRANT USAGE, SELECT ON SEQUENCE lab_sessions_session_id_seq TO lab_shop_app;
-GRANT SELECT, INSERT, UPDATE, DELETE ON lab_display_audit TO lab_shop_app;
+GRANT INSERT ON lab_display_audit TO lab_shop_app;
 GRANT USAGE, SELECT ON SEQUENCE lab_display_audit_audit_id_seq TO lab_shop_app;

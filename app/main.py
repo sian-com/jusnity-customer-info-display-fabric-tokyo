@@ -58,9 +58,11 @@ def find_customer(conn, request: Request):
         SELECT c.customer_id, c.full_name, c.login_email, c.postal_address, c.phone, c.points
         FROM lab_sessions s
         JOIN lab_customers c ON c.customer_id = s.customer_id
-        WHERE s.token_sha256 = %s AND s.revoked_at IS NULL
+        WHERE s.token_sha256 = %s
+          AND s.revoked_at IS NULL
+          AND s.created_at > now() - make_interval(secs => %s)
         """,
-        (token_digest(token),),
+        (token_digest(token), SESSION_MAX_AGE),
     ).fetchone()
     if not row:
         return None, None
@@ -145,6 +147,7 @@ def product_page(code: str, request: Request):
         body += "<p><a href='/'>ログインするとクイック購入を使えます</a></p>"
 
     resp = HTMLResponse(render_page(product["product_name"], body))
+    resp.headers["Vary"] = "Cookie"
     if customer:
         # ログイン済みの応答は共有キャッシュに保存させない（念のためのアプリ側の指示）
         resp.headers["Cache-Control"] = "private, no-store"
@@ -168,14 +171,16 @@ def me(request: Request):
 @app.post("/api/password")
 def change_password(payload: PasswordIn, request: Request):
     with get_conn() as conn:
-        customer, _ = find_customer(conn, request)
+        customer, token = find_customer(conn, request)
         if not customer:
+            record_audit(conn, None, "password_change", "denied_unauthenticated", token)
             return JSONResponse(status_code=401, content={"detail": "authentication_required"}, headers=NO_STORE)
         ok = conn.execute(
             "SELECT 1 FROM lab_customers WHERE customer_id = %s AND password_hash = crypt(%s, password_hash)",
             (customer["customer_id"], payload.current_password),
         ).fetchone()
         if not ok:
+            record_audit(conn, customer["customer_id"], "password_change", "denied_invalid_password", token)
             return JSONResponse(status_code=403, content={"detail": "invalid_current_password"}, headers=NO_STORE)
         if not (8 <= len(payload.new_password) <= 72):
             return JSONResponse(status_code=400, content={"detail": "invalid_new_password"}, headers=NO_STORE)
@@ -183,5 +188,10 @@ def change_password(payload: PasswordIn, request: Request):
             "UPDATE lab_customers SET password_hash = crypt(%s, gen_salt('bf', 8)) WHERE customer_id = %s",
             (payload.new_password, customer["customer_id"]),
         )
-        conn.commit()
+        # パスワード変更時は現在のセッション以外の既存セッションを失効させる
+        conn.execute(
+            "UPDATE lab_sessions SET revoked_at = now() WHERE customer_id = %s AND revoked_at IS NULL AND token_sha256 <> %s",
+            (customer["customer_id"], token_digest(token)),
+        )
+        record_audit(conn, customer["customer_id"], "password_change", "allowed", token)
     return JSONResponse({"status": "ok"}, headers=NO_STORE)
