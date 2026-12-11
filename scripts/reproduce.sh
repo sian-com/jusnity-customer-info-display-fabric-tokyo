@@ -24,9 +24,28 @@ echo "=== [0] Waiting for service readiness (${BASE_URL}/ready) ==="
 ready_ok=0
 for _ in $(seq 1 40); do
   resp="$(curl -fsS -m 2 "${BASE_URL}/ready" 2>/dev/null || true)"
-  if printf '%s' "$resp" | python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get("service")=="jusnity-shop-display-lab" else 1)' 2>/dev/null; then
-    ready_ok=1
-    break
+  if [[ -n "$resp" ]]; then
+    state="$(printf '%s' "$resp" | python3 -c '
+import sys, json
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("wait")
+    raise SystemExit(0)
+if d.get("service") != "jusnity-shop-display-lab":
+    print("wait")
+elif d.get("variant") == "vulnerable-main":
+    print("ok")
+else:
+    print("wrong:" + str(d.get("variant")))
+' 2>/dev/null || echo "wait")"
+    if [[ "$state" == "ok" ]]; then
+      ready_ok=1
+      break
+    elif [[ "$state" == wrong:* ]]; then
+      echo "FAIL: expected variant=vulnerable-main on ${BASE_URL}, got ${state#wrong:} (run 'docker compose down -v' before switching branches)" >&2
+      exit 1
+    fi
   fi
   sleep 1
 done
@@ -62,8 +81,8 @@ st, sess_a = lc.login(base, 1)
 if st != 200 or not sess_a:
     fail(f"login as customer 1 failed (status={st})")
 
-# 固定URLで商品ページを開く（共有キャッシュに乗る）
-url = "/products/P-1002"
+# 実行ごとに一意のクエリを付けたURLで商品ページを開く（再実行や事前閲覧のキャッシュ残留を避けつつ共有キャッシュに乗せる）
+url = f"/products/P-1002?probe={marker}"
 r_owner = lc.call(base, "GET", url, session=sess_a)
 if r_owner.status != 200:
     fail(f"owner product page status={r_owner.status}")
