@@ -1,9 +1,10 @@
-"""教材用の小さな通販デモ（脆弱性のある構成）。実在のサービスとは関係ありません。"""
+"""教材用の小さな通販デモ（修正済みの構成）。実在のサービスとは関係ありません。"""
 import hashlib
 import html
 import os
 import secrets
 import uuid
+from typing import Optional
 
 import psycopg
 from fastapi import FastAPI, Request
@@ -38,6 +39,16 @@ def token_digest(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def record_audit(conn, customer_id: Optional[int], event_kind: str, decision: str, session_ref: Optional[str]) -> None:
+    # 個人情報の本文は書かない。セッション識別子はハッシュの先頭だけを残す。
+    ref = (token_digest(session_ref)[:16] if session_ref else None)
+    conn.execute(
+        "INSERT INTO lab_display_audit (customer_id, event_kind, decision, session_ref) VALUES (%s, %s, %s, %s)",
+        (customer_id, event_kind, decision, ref),
+    )
+    conn.commit()
+
+
 def find_customer(conn, request: Request):
     token = request.cookies.get(SESSION_COOKIE)
     if not token or len(token) > 128:
@@ -69,7 +80,7 @@ def render_page(title: str, body_html: str) -> str:
 def ready():
     with get_conn() as conn:
         cnt = conn.execute("SELECT count(*) AS cnt FROM lab_products").fetchone()["cnt"]
-    return {"status": "ok", "service": SERVICE_ID, "variant": "vulnerable-main", "products": cnt}
+    return {"status": "ok", "service": SERVICE_ID, "variant": "hardened-solution", "products": cnt}
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -97,8 +108,9 @@ def login(payload: LoginIn):
             "INSERT INTO lab_sessions (token_sha256, customer_id) VALUES (%s, %s)",
             (token_digest(token), row["customer_id"]),
         )
+        conn.commit()
     resp = JSONResponse({"status": "ok", "customer_id": row["customer_id"]}, headers=NO_STORE)
-    resp.set_cookie(SESSION_COOKIE, token, max_age=SESSION_MAX_AGE, path="/", httponly=False, samesite=None)
+    resp.set_cookie(SESSION_COOKIE, token, max_age=SESSION_MAX_AGE, path="/", httponly=True, samesite="lax")
     return resp
 
 
@@ -112,6 +124,8 @@ def product_page(code: str, request: Request):
         if not product:
             return HTMLResponse(render_page("見つかりません", "<h1>商品が見つかりません</h1>"), status_code=404)
         customer, token = find_customer(conn, request)
+        actor_id = customer["customer_id"] if customer else None
+        record_audit(conn, actor_id, "product_view", "allowed", token)
 
     body = (
         f"<h1>{html.escape(product['product_name'])}</h1>"
@@ -120,33 +134,34 @@ def product_page(code: str, request: Request):
         f"<p>{html.escape(product['description'])}</p>"
     )
     if customer:
-        # 会員向けのクイック購入欄（ページの中に会員の情報を埋め込んで表示する）
+        # 個人情報はページに埋め込まない。本人情報は認証必須の /api/me から取得する。
         body += (
-            "<section id='member-panel'><h2>クイック購入</h2><dl>"
-            f"<dt>お名前</dt><dd>{html.escape(customer['full_name'])} 様</dd>"
-            f"<dt>お届け先</dt><dd>{html.escape(customer['postal_address'])}</dd>"
-            f"<dt>電話番号</dt><dd>{html.escape(customer['phone'])}</dd>"
-            f"<dt>メールアドレス</dt><dd>{html.escape(customer['login_email'])}</dd>"
-            f"<dt>保有ポイント</dt><dd>{customer['points']}</dd>"
-            "</dl></section>"
+            "<section id='member-panel'><h2>クイック購入</h2>"
+            "<p>ログイン中です。お届け先などの会員情報は会員情報画面でご確認ください。</p>"
+            "<p data-fetch='/api/me'>（会員情報はこのページには表示しません）</p>"
+            "</section>"
         )
     else:
         body += "<p><a href='/'>ログインするとクイック購入を使えます</a></p>"
 
     resp = HTMLResponse(render_page(product["product_name"], body))
-    resp.headers["Cache-Control"] = "public, max-age=300"
     if customer:
-        # ログインの有効期限を延ばす
-        resp.set_cookie(SESSION_COOKIE, token, max_age=SESSION_MAX_AGE, path="/", httponly=False, samesite=None)
+        # ログイン済みの応答は共有キャッシュに保存させない（念のためのアプリ側の指示）
+        resp.headers["Cache-Control"] = "private, no-store"
+        resp.set_cookie(SESSION_COOKIE, token, max_age=SESSION_MAX_AGE, path="/", httponly=True, samesite="lax")
+    else:
+        resp.headers["Cache-Control"] = "public, max-age=300"
     return resp
 
 
 @app.get("/api/me")
 def me(request: Request):
     with get_conn() as conn:
-        customer, _ = find_customer(conn, request)
-    if not customer:
-        return JSONResponse(status_code=401, content={"detail": "authentication_required"}, headers=NO_STORE)
+        customer, token = find_customer(conn, request)
+        if not customer:
+            record_audit(conn, None, "me_view", "denied_unauthenticated", token)
+            return JSONResponse(status_code=401, content={"detail": "authentication_required"}, headers=NO_STORE)
+        record_audit(conn, customer["customer_id"], "me_view", "allowed", token)
     return JSONResponse(dict(customer), headers=NO_STORE)
 
 
@@ -168,4 +183,5 @@ def change_password(payload: PasswordIn, request: Request):
             "UPDATE lab_customers SET password_hash = crypt(%s, gen_salt('bf', 8)) WHERE customer_id = %s",
             (payload.new_password, customer["customer_id"]),
         )
+        conn.commit()
     return JSONResponse({"status": "ok"}, headers=NO_STORE)

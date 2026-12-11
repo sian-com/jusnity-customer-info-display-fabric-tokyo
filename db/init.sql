@@ -1,8 +1,8 @@
 -- 教材用の架空データだけを入れる（実在の人・会社・認証情報は入れない）
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
--- 設定の不備：アプリ接続ロールに過大な権限（SUPERUSER）を付けてしまっている
-CREATE ROLE lab_shop_app LOGIN SUPERUSER PASSWORD 'lab_shop_app_demo_pass';
+-- 最小権限のアプリ接続ロール（SUPERUSER を付けない）
+CREATE ROLE lab_shop_app LOGIN PASSWORD 'lab_shop_app_demo_pass';
 
 CREATE TABLE lab_products (
     product_code TEXT PRIMARY KEY,
